@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from anonymizer import Anonymized
+from record import Anonymized
 
 STATUS = "skeleton"
 ROLE = "Shortens long anonymized material into a statement that cites its sources."
