@@ -34,7 +34,7 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
       - name: Check out this repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: ws/${{ github.event.repository.name }}
 
@@ -56,10 +56,10 @@ jobs:
             git clone --quiet --depth 1 --branch "$ref" "$url" "$repo"
           done
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Build the image (utils/Dockerfile)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ws
           file: ws/utils/Dockerfile
