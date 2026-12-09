@@ -1,0 +1,131 @@
+# The summarizer-text gate (dev-log/summarizer/dev-plan-text.md), run in the
+# operations-orchestra Docker image, so developers need no Docker locally.
+#
+# The image needs every Orchestra repository side by side, as in a developer's
+# workspace. This repository is checked out at the commit under test; each sibling
+# at the branch of the same name when it exists (a step spanning several
+# repositories), otherwise at main.
+#
+# The image is published to GitHub's container registry, tagged with a hash of the
+# files that define its environment (pixi.toml, pixi.lock, the Dockerfile and its
+# ignore list). A run pulls that tag; only when the tag is missing (the environment
+# changed) does it build the image, and push it when the token may. The code under
+# test is mounted over the image at /work, so the code baked into the image at build
+# time never matters.
+name: gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ORG: operations-orchestra
+  # The gate's pixi tasks, run from example-device/ (see the plan's Gate: line).
+  GATE_TASKS: test test-anon test-summarizer
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v7
+        with:
+          path: ws/${{ github.event.repository.name }}
+
+      - name: Check out the sibling repositories
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          SELF: ${{ github.event.repository.name }}
+        run: |
+          cd ws
+          for repo in record utils aggregator anonymizer summarizer sparsifier orchestrator example-device; do
+            [ "$repo" = "$SELF" ] && continue
+            url="https://github.com/$ORG/$repo.git"
+            if [ "$BRANCH" != main ] && git ls-remote --exit-code --heads "$url" "$BRANCH" >/dev/null; then
+              ref="$BRANCH"
+            else
+              ref=main
+            fi
+            echo "$repo @ $ref"
+            git clone --quiet --depth 1 --branch "$ref" "$url" "$repo"
+          done
+
+      - name: Name the image after its environment
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+          # A pull request from another repository gets a read-only token: it can
+          # pull the image but not publish one.
+          CAN_PUSH: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          key=$(cat ws/example-device/pixi.toml ws/example-device/pixi.lock \
+                    ws/utils/Dockerfile ws/utils/Dockerfile.dockerignore | sha256sum | cut -c1-16)
+          echo "name=ghcr.io/${OWNER,,}/orchestra-env:$key" >> "$GITHUB_OUTPUT"
+          echo "can_push=$CAN_PUSH" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the image, if this environment was built before
+        id: pull
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          if docker pull --quiet "$IMAGE"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No image for this environment yet: building it."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.pull.outputs.found != 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build the image (utils/Dockerfile)
+        if: steps.pull.outputs.found != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: ws
+          file: ws/utils/Dockerfile
+          tags: ${{ steps.image.outputs.name }}
+          load: true
+          push: ${{ steps.image.outputs.can_push == 'true' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # On 2026-12-09 the runner had ~94 GB free with the 7.5 GB image loaded, so the
+      # job frees no disk space. GitHub only promises 14 GB: if this drops low, free
+      # space first (sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc).
+      - name: Disk space left
+        run: df -h / && docker system df
+
+      - name: Run the gate in the image
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          docker run --rm --read-only --tmpfs /tmp --network none \
+            -v "$PWD/ws":/work:ro -e GATE_TASKS --entrypoint bash "$IMAGE" -c '
+              set -e
+              source /opt/orchestra/shell-hook.sh
+              export PYTHONPATH=/work/record:/work/utils:/work/aggregator:/work/anonymizer:/work/summarizer:/work/sparsifier:/work/orchestrator:/work/example-device
+              cd /work/example-device
+              for task in $GATE_TASKS; do
+                cmd=$(python -c "import sys, tomllib; t = tomllib.load(open(\"pixi.toml\", \"rb\"))[\"tasks\"][sys.argv[1]]; print(t if isinstance(t, str) else t[\"cmd\"])" "$task")
+                echo "::group::$task: $cmd"
+                eval "$cmd -p no:cacheprovider"
+                echo "::endgroup::"
+              done'
